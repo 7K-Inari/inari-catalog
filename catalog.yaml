@@ -34,6 +34,14 @@ packages:
     category: "policy"
     ociRef: "ghcr.io/7k-inari/catalog/cost-guardrails:1.3.0"
     channelRef: "ghcr.io/7k-inari/catalog/cost-guardrails:incubating"
+  - name: external-dns
+    version: "1.0.0"
+    channel: "stable"
+    type: "platform-app"
+    description: "ExternalDNS catalog package for the platform cluster: synchronizes Kubernetes Service and Ingress sources with environment-configured DNS providers; runtime ownership remains in inari-release-bundle."
+    category: "platform"
+    ociRef: "ghcr.io/7k-inari/catalog/external-dns:1.0.0"
+    channelRef: "ghcr.io/7k-inari/catalog/external-dns:stable"
   - name: external-secrets
     version: "1.3.0"
     channel: "stable"

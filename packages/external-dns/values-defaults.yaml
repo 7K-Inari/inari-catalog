@@ -1,0 +1,13 @@
+replicaCount: 1
+policy: upsert-only
+registry: txt
+interval: 1m
+sources:
+  - service
+  - ingress
+serviceMonitor:
+  enabled: true
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
