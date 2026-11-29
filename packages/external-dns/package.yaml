@@ -1,0 +1,9 @@
+version: 1.0.0
+channel: stable
+type: platform-app
+target: platform
+description: >-
+  ExternalDNS catalog package for the platform cluster: synchronizes Kubernetes
+  Service and Ingress sources with environment-configured DNS providers;
+  runtime ownership remains in inari-release-bundle.
+category: platform
