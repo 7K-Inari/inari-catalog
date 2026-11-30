@@ -551,5 +551,48 @@ raise SystemExit(2)
             )
 
 
+class TestWorkflowContract(unittest.TestCase):
+    def test_test_workflow_supplies_real_single_package_receipts(self):
+        path = ROOT / ".github/workflows/test.yml"
+        text = path.read_text()
+        self.assertIn("workflow_call:", text)
+        self.assertIn('package: {required: false, type: string, default: ""}', text)
+        self.assertIn('PACKAGE_INPUT: "${{ inputs.package }}"', text)
+        self.assertIn('expected exactly one selected package', text)
+        self.assertEqual(text.count("core-release-evidence.py receipt"), 3)
+        self.assertEqual(text.count('tee "${RUNNER_TEMP}/package-test.log"'), 3)
+        self.assertEqual(text.count("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"), 3)
+        self.assertEqual(text.count("core-test-receipt-${{ matrix.package }}-${{ github.run_id }}-${{ github.run_attempt }}"), 3)
+        self.assertIn("permissions:\n  contents: read", text)
+        for forbidden in ("id-token: write", "packages: write", "attestations: write", "secrets: inherit"):
+            self.assertNotIn(forbidden, text)
+
+    def test_release_oci_tests_signs_and_verifies_before_stable_channel(self):
+        path = ROOT / ".github/workflows/release-oci.yml"
+        text = path.read_text()
+        self.assertIn("test:\n    uses: ./.github/workflows/test.yml", text)
+        self.assertIn("uses: ./.github/workflows/test.yml", text)
+        self.assertIn("package: ${{ inputs.package }}", text)
+        self.assertIn("needs: test", text)
+        self.assertIn("actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333", text)
+        self.assertIn("oras manifest fetch", text)
+        self.assertIn("scripts/sign-and-verify-core-release.sh", text)
+        self.assertIn("VERIFICATION_RECEIPT:", text)
+        self.assertIn("CORE_PACKAGE_TYPE:", text)
+        self.assertIn("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", text)
+        wrapper = text.index("scripts/sign-and-verify-core-release.sh")
+        channel_tag = text.index('oras tag "${repo}@${ARTIFACT_DIGEST}" "${{ inputs.channel }}"')
+        self.assertGreater(channel_tag, wrapper)
+        for forbidden in ("attestations: write", "actions: read", "artifact-metadata: write", "secrets: inherit"):
+            self.assertNotIn(forbidden, text)
+
+    def test_validate_and_release_graph_enforce_the_new_gate(self):
+        validate = (ROOT / ".github/workflows/validate.yml").read_text()
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        self.assertIn("python3 scripts/test-core-release-evidence.py", validate)
+        self.assertIn("needs: [release, publish-oci]", release)
+        self.assertIn("needs: [release, finalize]", release)
+
+
 if __name__ == "__main__":
     unittest.main()
