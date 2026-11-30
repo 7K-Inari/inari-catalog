@@ -559,6 +559,16 @@ class TestWorkflowContract(unittest.TestCase):
         self.assertIn('package: {required: false, type: string, default: ""}', text)
         self.assertIn('PACKAGE_INPUT: "${{ inputs.package }}"', text)
         self.assertIn('expected exactly one selected package', text)
+        self.assertIn('release evidence changed; running all package suites', text)
+        self.assertIn('changed=$(git diff --name-only origin/main HEAD)', text)
+        for path in (
+            '.github/workflows/test.yml',
+            '.github/workflows/release-oci.yml',
+            'scripts/core-release-evidence.py',
+            'scripts/sign-and-verify-core-release.sh',
+            'scripts/test-core-release-evidence.py',
+        ):
+            self.assertIn(f'      - "{path}"', text)
         self.assertEqual(text.count("core-release-evidence.py receipt"), 3)
         self.assertEqual(text.count('tee "${RUNNER_TEMP}/package-test.log"'), 3)
         self.assertEqual(text.count("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"), 3)
