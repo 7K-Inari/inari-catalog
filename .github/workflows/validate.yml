@@ -31,6 +31,9 @@ jobs:
       - name: Test catalog index generator
         run: python3 scripts/test-build-catalog-index.py
 
+      - name: Test core release evidence controls
+        run: python3 scripts/test-core-release-evidence.py
+
       - name: Validate RGD structure
         run: python3 scripts/validate-rgd.py
 

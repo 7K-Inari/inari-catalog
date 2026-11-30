@@ -1,7 +1,7 @@
 name: release-oci
 
-# Reusable workflow: package one catalog package as an OCI artifact, push it
-# to GHCR with version and channel tags, and cosign-sign it (keyless OIDC).
+# Reusable workflow: test and package one catalog package as an OCI artifact,
+# sign it and attach SLSA/test evidence, then verify everything before channels.
 # Invoked ONLY from release.yml via workflow_call — never on tag pushes.
 
 on:
@@ -28,16 +28,44 @@ env:
   IMAGE_PREFIX: ghcr.io/7k-inari/catalog
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+    with:
+      package: ${{ inputs.package }}
+    permissions:
+      contents: read
+
   publish:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.x"
 
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2
 
-      - name: Package and push OCI artifact
+      - name: Resolve package test identity
+        id: package
+        run: |
+          set -euo pipefail
+          manifest="packages/${{ inputs.package }}/package.yaml"
+          type="$(sed -n 's/^type:[[:space:]]*//p' "$manifest" | tr -d '"'"'")"
+          type="${type:-kro-rgd}"
+          case "$type" in kro-rgd|policy-pack|platform-app) ;; *) echo "unsupported package type: $type" >&2; exit 1 ;; esac
+          echo "type=$type" >> "$GITHUB_OUTPUT"
+
+      - name: Download the real package-test receipt
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: core-test-receipt-${{ inputs.package }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/core-test-receipt
+
+      - name: Package and push OCI artifact without moving its channel
         id: push
         env:
           ORAS_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
@@ -53,14 +81,41 @@ jobs:
           digest="$(oras push "${repo}:${{ inputs.version }}" \
             --artifact-type application/vnd.inari.catalog.package.v1+yaml \
             . | tee /dev/stderr | grep -oP 'Digest: \K\S+')"
-          oras tag "${repo}@${digest}" "${{ inputs.version }}" "${{ inputs.channel }}"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "ref=${repo}@${digest}" >> "$GITHUB_OUTPUT"
 
-      - name: Cosign sign (keyless)
-        run: cosign sign --yes "${{ steps.push.outputs.ref }}"
+      - name: Read back the exact OCI manifest
+        env:
+          ARTIFACT_MANIFEST: ${{ runner.temp }}/core-package-manifest.json
+        run: oras manifest fetch "${{ steps.push.outputs.ref }}" > "$ARTIFACT_MANIFEST"
 
-      - name: Cosign verify smoke check
+      - name: Sign and independently verify signature, SLSA, and test evidence
+        env:
+          ARTIFACT_REF: ${{ steps.push.outputs.ref }}
+          ARTIFACT_REPOSITORY: ${{ env.IMAGE_PREFIX }}/${{ inputs.package }}
+          ARTIFACT_DIGEST: ${{ steps.push.outputs.digest }}
+          ARTIFACT_MANIFEST: ${{ runner.temp }}/core-package-manifest.json
+          TEST_RECEIPT: ${{ runner.temp }}/core-test-receipt/core-test-receipt.json
+          VERIFICATION_RECEIPT: ${{ runner.temp }}/core-release-verification.json
+          RELEASE_WORKFLOW_NAME: ${{ github.workflow }}
+          CORE_PACKAGE: ${{ inputs.package }}
+          CORE_PACKAGE_TYPE: ${{ steps.package.outputs.type }}
+          CORE_VERSION: ${{ inputs.version }}
+          CORE_CHANNEL: ${{ inputs.channel }}
+        run: scripts/sign-and-verify-core-release.sh
+
+      - name: Upload verified release-evidence receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: core-release-verification-${{ inputs.package }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/core-release-verification.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Move package channel only after complete verification
+        env:
+          ARTIFACT_DIGEST: ${{ steps.push.outputs.digest }}
         run: |
-          cosign verify "${{ steps.push.outputs.ref }}" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            --certificate-identity-regexp "https://github.com/${{ github.repository }}/"
+          set -euo pipefail
+          repo="${IMAGE_PREFIX}/${{ inputs.package }}"
+          oras tag "${repo}@${ARTIFACT_DIGEST}" "${{ inputs.channel }}"
