@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -246,6 +247,143 @@ def build_predicates(
     return slsa, test
 
 
+def load_json_documents(path: Path) -> list[Any]:
+    """Load one JSON value or a whitespace-separated cosign output stream."""
+    text = path.read_text(encoding="utf-8")
+    decoder = json.JSONDecoder()
+    documents = []
+    offset = 0
+    while True:
+        while offset < len(text) and text[offset].isspace():
+            offset += 1
+        if offset == len(text):
+            break
+        document, offset = decoder.raw_decode(text, offset)
+        documents.extend(document if isinstance(document, list) else [document])
+    if not documents:
+        raise ValueError(f"no signed attestation statements in {path}")
+    return documents
+
+
+def signed_statements(path: Path) -> list[dict[str, Any]]:
+    statements = []
+    for document in load_json_documents(path):
+        if not isinstance(document, dict):
+            raise ValueError("signed attestation must be a JSON object")
+        if isinstance(document.get("payload"), str):
+            try:
+                statement = json.loads(base64.b64decode(document["payload"], validate=True))
+            except (ValueError, json.JSONDecodeError) as exc:
+                raise ValueError("signed attestation payload is invalid") from exc
+        elif isinstance(document.get("predicate"), dict):
+            statement = document
+        else:
+            raise ValueError("signed attestation has no in-toto payload")
+        if not isinstance(statement, dict):
+            raise ValueError("signed in-toto statement must be an object")
+        statements.append(statement)
+    return statements
+
+
+def verify_statements(
+    path: Path,
+    *,
+    predicate_type: str,
+    expected_predicate: dict[str, Any],
+    env: dict[str, str],
+) -> None:
+    expected_repository = env["ARTIFACT_REPOSITORY"]
+    expected_digest = env["ARTIFACT_DIGEST"].removeprefix("sha256:")
+    statements = signed_statements(path)
+    for statement in statements:
+        if statement.get("_type") != "https://in-toto.io/Statement/v0.1":
+            raise ValueError("unexpected in-toto statement type")
+        if statement.get("predicateType") != predicate_type:
+            raise ValueError(f"signed predicate type must be {predicate_type}")
+        subject = statement.get("subject")
+        if not isinstance(subject, list) or len(subject) != 1:
+            raise ValueError("signed statement must contain exactly one artifact subject")
+        expected_subject = {
+            "name": expected_repository,
+            "digest": {"sha256": expected_digest},
+        }
+        if subject[0] != expected_subject:
+            raise ValueError("signed statement subject repository/digest mismatch")
+        if statement.get("predicate") != expected_predicate:
+            raise ValueError(f"signed {predicate_type} predicate content mismatch")
+
+
+def verify_evidence(
+    *,
+    receipt_path: Path,
+    manifest_path: Path,
+    slsa_attestations_path: Path,
+    test_attestations_path: Path,
+    slsa_predicate_path: Path,
+    test_predicate_path: Path,
+    env: dict[str, str],
+    output: Path,
+) -> dict[str, Any]:
+    """Verify every signed statement and only then emit a verification receipt."""
+    expected_slsa = json.loads(slsa_predicate_path.read_text(encoding="utf-8"))
+    expected_test = json.loads(test_predicate_path.read_text(encoding="utf-8"))
+    rebuilt_slsa, rebuilt_test = build_predicates(
+        receipt_path=receipt_path,
+        manifest_path=manifest_path,
+        env=env,
+    )
+    try:
+        slsa_finished = parse_time(expected_slsa["runDetails"]["metadata"]["finishedOn"])
+        test_finished = parse_time(expected_test["finishedAt"])
+        test_completed = parse_time(expected_test["tests"][0]["completedAt"])
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError("expected predicate timestamps are missing") from exc
+    now = datetime.now(timezone.utc)
+    if slsa_finished > now + timedelta(minutes=5) or test_finished > now + timedelta(minutes=5):
+        raise ValueError("signed predicate completion is future-dated")
+    if slsa_finished < test_completed or test_finished < test_completed:
+        raise ValueError("signed predicate completion precedes the actual test completion")
+    rebuilt_slsa["runDetails"]["metadata"]["finishedOn"] = expected_slsa["runDetails"]["metadata"]["finishedOn"]
+    rebuilt_test["finishedAt"] = expected_test["finishedAt"]
+    if rebuilt_slsa != expected_slsa or rebuilt_test != expected_test:
+        raise ValueError("expected predicate does not match the independently rebuilt binding")
+    verify_statements(
+        slsa_attestations_path,
+        predicate_type=SLSA_PREDICATE_TYPE,
+        expected_predicate=expected_slsa,
+        env=env,
+    )
+    verify_statements(
+        test_attestations_path,
+        predicate_type=TEST_PREDICATE_TYPE,
+        expected_predicate=expected_test,
+        env=env,
+    )
+    source = source_from_env(env)
+    run_id, attempt = run_from_env(env)
+    verification = {
+        "schema": "inari.core-release-verification.v1",
+        "status": "verified",
+        "source": source,
+        "release": {
+            "workflowPath": RELEASE_WORKFLOW,
+            "callerWorkflowPath": CALLER_WORKFLOW,
+            "runId": run_id,
+            "runAttempt": attempt,
+        },
+        "artifact": expected_test["artifact"],
+        "requiredLanes": [test["lane"] for test in expected_test["tests"]],
+        "slsaPredicateType": SLSA_PREDICATE_TYPE,
+        "testPredicateType": TEST_PREDICATE_TYPE,
+        "testEvidenceDigest": expected_test["evidenceDigest"],
+        "slsaPredicateSha256": "sha256:" + hashlib.sha256(slsa_predicate_path.read_bytes()).hexdigest(),
+        "testPredicateSha256": "sha256:" + hashlib.sha256(test_predicate_path.read_bytes()).hexdigest(),
+        "verifiedAt": timestamp(),
+    }
+    write_json(output, verification)
+    return verification
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -258,6 +396,14 @@ def main() -> int:
     build.add_argument("--receipt", type=Path, required=True)
     build.add_argument("--manifest", type=Path, required=True)
     build.add_argument("--output-dir", type=Path, required=True)
+    verify = commands.add_parser("verify", help="verify signed SLSA and test statements")
+    verify.add_argument("--receipt", type=Path, required=True)
+    verify.add_argument("--manifest", type=Path, required=True)
+    verify.add_argument("--slsa-attestations", type=Path, required=True)
+    verify.add_argument("--test-attestations", type=Path, required=True)
+    verify.add_argument("--slsa-predicate", type=Path, required=True)
+    verify.add_argument("--test-predicate", type=Path, required=True)
+    verify.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
         if args.command == "receipt":
@@ -279,6 +425,18 @@ def main() -> int:
             write_json(args.output_dir / "slsa-predicate.json", slsa)
             write_json(args.output_dir / "test-predicate.json", test)
             print(f"built release evidence for {os.environ['ARTIFACT_REF']}")
+        elif args.command == "verify":
+            verification = verify_evidence(
+                receipt_path=args.receipt,
+                manifest_path=args.manifest,
+                slsa_attestations_path=args.slsa_attestations,
+                test_attestations_path=args.test_attestations,
+                slsa_predicate_path=args.slsa_predicate,
+                test_predicate_path=args.test_predicate,
+                env=dict(os.environ),
+                output=args.output,
+            )
+            print(f"verified signature, SLSA, and signed test evidence for {verification['artifact']['repository']}@{verification['artifact']['digest']}")
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1
