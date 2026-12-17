@@ -12,10 +12,19 @@ name: test
 on:
   pull_request:
     branches: [main]
-    paths: ["packages/**"]
+    paths:
+      - "packages/**"
+      - ".github/workflows/test.yml"
+      - ".github/workflows/release-oci.yml"
+      - "scripts/core-release-evidence.py"
+      - "scripts/sign-and-verify-core-release.sh"
+      - "scripts/test-core-release-evidence.py"
   push:
     branches: [main]
     paths: ["packages/**"]
+  workflow_call:
+    inputs:
+      package: {required: false, type: string, default: ""}
 
 permissions:
   contents: read
@@ -33,11 +42,23 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - id: set
+        env:
+          PACKAGE_INPUT: "${{ inputs.package }}"
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
+          if [ -n "$PACKAGE_INPUT" ]; then
+            grep -qE '^[a-z0-9][a-z0-9-]*$' <<< "$PACKAGE_INPUT"
+            [ -f "packages/$PACKAGE_INPUT/package.yaml" ] || { echo "release package is missing" >&2; exit 1; }
+            changed="$PACKAGE_INPUT"
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
             git fetch origin main --depth=1
-            changed=$(git diff --name-only origin/main HEAD -- packages | cut -d/ -f2 | sort -u)
+            all_changed=$(git diff --name-only origin/main HEAD)
+            if grep -qE '^(\.github/workflows/(test|release-oci)\.yml|scripts/(core-release-evidence|test-core-release-evidence)\.py|scripts/sign-and-verify-core-release\.sh)$' <<< "$all_changed"; then
+              echo "release evidence changed; running all package suites"
+              changed=$(ls packages)
+            else
+              changed=$(git diff --name-only origin/main HEAD -- packages | cut -d/ -f2 | sort -u)
+            fi
           else
             changed=$(ls packages)
           fi
@@ -51,6 +72,10 @@ jobs:
               platform-app) app=$(echo "$app"    | jq -c --arg p "$p" '. + [$p]') ;;
             esac
           done
+          if [ -n "$PACKAGE_INPUT" ]; then
+            selected=$(jq -n --argjson rgd "$rgd" --argjson policy "$policy" --argjson app "$app" '$rgd + $policy + $app | length')
+            [ "$selected" -eq 1 ] || { echo "expected exactly one selected package" >&2; exit 1; }
+          fi
           echo "rgd=$rgd" >> "$GITHUB_OUTPUT"
           echo "policy=$policy" >> "$GITHUB_OUTPUT"
           echo "app=$app" >> "$GITHUB_OUTPUT"
@@ -93,7 +118,31 @@ jobs:
           fi
 
       - name: Run render/validation tests
-        run: packages/${{ matrix.package }}/tests/run.sh
+        run: |
+          set -o pipefail
+          packages/${{ matrix.package }}/tests/run.sh 2>&1 | tee "${RUNNER_TEMP}/package-test.log"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        if: inputs.package != ''
+        with:
+          python-version: "3.x"
+
+      - name: Build package-test evidence receipt
+        if: inputs.package != ''
+        run: |
+          python3 scripts/core-release-evidence.py receipt \
+            --package "${{ matrix.package }}" --package-type kro-rgd \
+            --log "${RUNNER_TEMP}/package-test.log" \
+            --output "${RUNNER_TEMP}/core-test-receipt.json"
+
+      - name: Upload package-test evidence receipt
+        if: inputs.package != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: core-test-receipt-${{ matrix.package }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/core-test-receipt.json
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Debug on failure
         if: failure()
@@ -118,7 +167,31 @@ jobs:
           node_image: ${{ env.KIND_NODE_IMAGE }}
 
       - name: Run admission tests
-        run: packages/${{ matrix.package }}/tests/run.sh
+        run: |
+          set -o pipefail
+          packages/${{ matrix.package }}/tests/run.sh 2>&1 | tee "${RUNNER_TEMP}/package-test.log"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        if: inputs.package != ''
+        with:
+          python-version: "3.x"
+
+      - name: Build package-test evidence receipt
+        if: inputs.package != ''
+        run: |
+          python3 scripts/core-release-evidence.py receipt \
+            --package "${{ matrix.package }}" --package-type policy-pack \
+            --log "${RUNNER_TEMP}/package-test.log" \
+            --output "${RUNNER_TEMP}/core-test-receipt.json"
+
+      - name: Upload package-test evidence receipt
+        if: inputs.package != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: core-test-receipt-${{ matrix.package }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/core-test-receipt.json
+          if-no-files-found: error
+          retention-days: 30
 
   package-platform-app:
     needs: changes
@@ -141,4 +214,23 @@ jobs:
         run: python3 -m pip install jsonschema pyyaml
 
       - name: Run helm render tests
-        run: packages/${{ matrix.package }}/tests/run.sh
+        run: |
+          set -o pipefail
+          packages/${{ matrix.package }}/tests/run.sh 2>&1 | tee "${RUNNER_TEMP}/package-test.log"
+
+      - name: Build package-test evidence receipt
+        if: inputs.package != ''
+        run: |
+          python3 scripts/core-release-evidence.py receipt \
+            --package "${{ matrix.package }}" --package-type platform-app \
+            --log "${RUNNER_TEMP}/package-test.log" \
+            --output "${RUNNER_TEMP}/core-test-receipt.json"
+
+      - name: Upload package-test evidence receipt
+        if: inputs.package != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: core-test-receipt-${{ matrix.package }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/core-test-receipt.json
+          if-no-files-found: error
+          retention-days: 30
