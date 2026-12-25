@@ -51,6 +51,46 @@ flowchart LR
    plus a dated tag for traceability), cosign-signed keylessly. Point
    inari-server's `INARI_CATALOG_OCI_INDEX_REF` at the `:latest` ref.
 
+### Signed build and test evidence
+
+For every stable package publication, `release-oci.yml` first calls the existing
+`test.yml` workflow for exactly that package at the release commit. The selected
+KRO, policy, or platform-app job must run `packages/<name>/tests/run.sh`
+successfully. It then creates `inari.core-package-test-receipt.v1`, binding the
+source repository/SHA/ref, release run/attempt, required matrix lane, test
+command, completion time, and SHA-256 of the real test log. The receipt is passed
+between jobs as a run-scoped GitHub artifact; test jobs retain only
+`contents: read` and receive no signing or publication credentials.
+
+After the real test passes, the publish job pushes the immutable version tag and
+reads back the exact OCI manifest. `scripts/core-release-evidence.py` rejects a
+missing, failed, stale, future-dated, wrong-run, wrong-source, wrong-package, or
+wrong-digest receipt before signing. It builds:
+
+- a SLSA v1 predicate (`https://slsa.dev/provenance/v1`) describing the actual
+  core package build, resolved source commit, release workflow/run/attempt, and
+  artifact repository/digest/media types; and
+- an `inari.core-test-evidence.v1` predicate attached with the signed test
+  predicate type `https://inari.dev/attestations/test-evidence/v1`, including the
+  actual test workflow/run/attempt, required lane, log evidence digest,
+  completion, and receipt digest.
+
+`scripts/sign-and-verify-core-release.sh` uses the existing keyless cosign,
+Rekor, and OCI-referrer path for the artifact signature and both predicates. It
+then independently verifies the exact core workflow OIDC identity and source
+claims, every returned in-toto subject, predicate type, and complete predicate
+content. No GitHub `attestations: write`, Actions read, new App, PAT, or other
+permission expansion is used. The package's stable/incubating channel moves only
+after complete verification and receipt upload. `release.yml` still waits for
+all package jobs before finalization and index handling.
+
+Existing artifacts without this SLSA and signed-test evidence remain historical
+and fail the new evidence gate; an unsigned green test run is never relabeled as
+signed evidence. Edge artifacts likewise do not satisfy this stable-release
+contract. Future candidates require fresh tests and evidence at their actual
+source and digest, followed by the separately governed merge, release,
+finalization/index, and non-production admission gates.
+
 ### Registry auth for consumers
 
 inari-server pulls the index and package artifacts with go-containerregistry's
